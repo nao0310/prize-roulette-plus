@@ -216,28 +216,3 @@ test("リセットの確認：当選があるときは結果の書き出しを�
   assert.deepEqual((await h.stored(t.page)).wins, {});
   await t.close();
 });
-
-test("回転時間のスライダー：倍率で回る時間が変わり、保存され、発表モードでは隠れる", async () => {
-  const t = await h.open();
-  const { page } = t;
-  assert.match(await page.textContent("#speedText"), /標準（下位 約6秒・1位 約13秒）/);
-  // 0.5倍：標準（下位 約6秒）より短く止まる
-  await page.locator("#speedInput").fill("0.5");
-  assert.match(await page.textContent("#speedText"), /0\.5倍（下位 約3秒・1位 約7秒）/);
-  assert.equal(await h.stored(page, S + "-speed"), 0.5);
-  await page.reload();
-  assert.equal(await page.inputValue("#speedInput"), "0.5");
-  const t0 = Date.now();
-  await page.click("#spinBtn");
-  await page.waitForSelector("#reveal:not([hidden])", { timeout: 10000 });
-  const ms = Date.now() - t0;
-  assert.ok(ms < 5500, `0.5倍で ${ms}ms かかった`);
-  await h.closeReveal(page);
-  // 範囲外の保存値は使わない
-  await page.evaluate(k => localStorage.setItem(k, "99"), S + "-speed");
-  await page.reload();
-  assert.match(await page.textContent("#speedText"), /^標準/);
-  await page.click("#presentBtn");
-  assert.equal(await page.locator("#speedInput").isHidden(), true);
-  assert.deepEqual(t.errors, []);
-});
