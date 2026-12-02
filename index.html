@@ -149,6 +149,11 @@ header { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-i
 .people-row input:focus-visible { outline: 3px solid var(--gold); outline-offset: 2px; }
 .people-row input:disabled { opacity: .6; }
 .people-note { font-size: 12px; color: var(--ink-dim); font-weight: 500; }
+/* 回転時間のスライダー */
+.speed-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin: -2px 0 10px; font-weight: 800; }
+.speed-row input[type="range"] { flex: 1 1 140px; max-width: 260px; min-width: 0; accent-color: var(--gold); cursor: pointer; }
+.speed-row input[type="range"]:focus-visible { outline: 3px solid var(--gold); outline-offset: 2px; }
+.speed-text { font-size: 12px; color: var(--ink-dim); font-weight: 500; font-variant-numeric: tabular-nums; }
 .load-msg.error { color: #ff9aac; }
 .roster-msg { margin: -4px 0 8px; font-size: 13px; font-weight: 800; color: #9fe1cb; }
 .who { display: block; margin-top: 2px; font-size: .85em; color: var(--gold); overflow-wrap: anywhere; }
@@ -349,6 +354,7 @@ body.tension .wheel-box { transform: scale(1.035); }
   .card { padding: 12px 14px; }
   .list-head { margin-bottom: 6px; }
   .people-row { margin-bottom: 6px; }
+  .speed-row { margin-bottom: 6px; }
   .people-row input { font-size: 18px; padding: 2px 8px; }
   .prize-list { row-gap: 4px; }
   .prow { padding: 2px 8px; border-radius: 10px; }
@@ -395,7 +401,7 @@ body.tension .wheel-box { transform: scale(1.035); }
   .spin-btn { font-size: 18px; padding: 6px 28px; box-shadow: 0 4px 0 #b8801a; }
   .card { padding: 8px 10px; }
   .people-row input { font-size: 15px; width: 72px; }
-  .people-row, .list-head { font-size: 12px; }
+  .people-row, .speed-row, .list-head { font-size: 12px; }
   .prize-list { grid-template-columns: minmax(0, 1fr); }
   #loadMsg, #absentMsg, #joinMsg { display: none !important; }
   .reveal-inner {
@@ -415,7 +421,7 @@ body.tension .wheel-box { transform: scale(1.035); }
 
 /* ---- 発表モード：設定用のボタンや入力欄を隠して、会場に映す画面をすっきりさせる ---- */
 body.present #presentBtn, body.present #soundBtn, body.present #resetBtn,
-body.present .list-tools, body.present .people-row, body.present #loadMsg, body.present #rosterMsg, body.present .hint { display: none !important; }
+body.present .list-tools, body.present .people-row, body.present .speed-row, body.present #loadMsg, body.present #rosterMsg, body.present .hint { display: none !important; }
 body.present .list-head { margin-bottom: 8px; }
 body.present .list-head h2 { font-size: 14px; }
 .present-exit { opacity: .6; }
@@ -660,6 +666,11 @@ body.kiosk .kiosk { min-height: 100%; box-sizing: border-box; align-content: cen
           <span>人（ルーレットは 1〜<span id="peopleMax">100</span>番）</span>
           <span class="people-tip">受付をすると、受付した人の番号だけで抽選します</span>
           <span class="people-note" id="peopleNote"></span>
+        </div>
+        <div class="speed-row">
+          <label for="speedInput">回転時間</label>
+          <input type="range" id="speedInput" min="0.5" max="4" step="0.25" value="1" aria-describedby="speedText">
+          <span class="speed-text" id="speedText"></span>
         </div>
         <p class="absent-msg" id="absentMsg" hidden></p>
         <p class="roster-msg" id="joinMsg" role="status" hidden></p>
@@ -1105,8 +1116,11 @@ body.kiosk .kiosk { min-height: 100%; box-sizing: border-box; align-content: cen
   let tension = false, lastBeat = 0, beatPulse = 0, beatTimer = null;
   let lastRot = 0, lastNow = 0, speed = 0;
   const easeOutQuart = t => 1 - Math.pow(1 - t, 4);
-  // 最後の数マスをじわじわ進む時間が長くなる減速（5乗）
-  const easeOutQuint = t => 1 - Math.pow(1 - t, 5);
+  // 本回転の動き：はじめの3割は一定の速さで回り、そこから一定の割合で減速して止まる（本物のルーレットと同じ減り方。速さはつなぎ目で一致）。
+  // 減速のカーブを急にすると前半で回転のほとんどを終えてしまい、後半がほぼ止まって見えるため、止まる直前まで動きを残す
+  const CRUISE = 0.3, DECEL = 2, CRUISE_V = 1 / (CRUISE + (1 - CRUISE) / DECEL);
+  const easeSpin = t => t < CRUISE ? CRUISE_V * t
+    : CRUISE_V * CRUISE + CRUISE_V * (1 - CRUISE) / DECEL * (1 - Math.pow(1 - (t - CRUISE) / (1 - CRUISE), DECEL));
   const easeInOutSine = t => -(Math.cos(Math.PI * t) - 1) / 2;
   const easeInOutCubic = t => t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
   let lastTickIdx = -1, kick = 0;
@@ -1115,6 +1129,14 @@ body.kiosk .kiosk { min-height: 100%; box-sizing: border-box; align-content: cen
   let volScale = 1;      // BGMを鳴らす間だけ音量を下げるための倍率
   let soundOn = true;
   try { soundOn = localStorage.getItem(STORE + "-sound") !== "off"; } catch (e) {}
+  // 回転時間の倍率（0.5〜4倍、標準は1倍）。この端末に保存し、次に回すときから使う
+  const SPEED_MIN = 0.5, SPEED_MAX = 4;
+  let spinScale = 1;
+  function loadSpeed() {
+    spinScale = 1;
+    try { const v = parseFloat(localStorage.getItem(STORE + "-speed")); if (v >= SPEED_MIN && v <= SPEED_MAX) spinScale = v; } catch (e) {}
+  }
+  loadSpeed();
 
   function rebuildWheel() {
     const set = new Set([...Object.values(wins), ...absent]);
@@ -1388,9 +1410,10 @@ body.kiosk .kiosk { min-height: 100%; box-sizing: border-box; align-content: cen
   // ---------- 抽選 ----------
   const spinBtn = document.getElementById("spinBtn");
   /*
-    演出の流れ（合計 約10〜13秒、3位以上はさらに約2秒長い）
+    演出の流れ（11位以下は約6秒、4〜10位は約7.5秒、2・3位は約10.5秒、1位は約13秒）
      1. ため   : 少し逆回転して力をためる
-     2. 本回転 : 一気に加速し、最後の数秒はじわじわ1マスずつ進む
+     2. 本回転 : 一気に加速して一定の速さで回り、そこから一定の割合で減速して止まる
+                （上の秒数は標準。「回転時間」のスライダーで 0.5〜4倍 に変えられる）
      3. 寸止め : 4割は「当たりのマスにギリギリ入って」止まる
      4. 一拍   : 止まってから0.65秒の沈黙のあと発表
   */
@@ -1416,18 +1439,18 @@ body.kiosk .kiosk { min-height: 100%; box-sizing: border-box; align-content: cen
             : rand() < 0.4 ? 0.06 + rand() * 0.14 : 0.3 + rand() * 0.4;
     const land = -(winIdx + 1 - f) * seg;
     // 回転の長さは順位で変える（人数には関係なく一定）。下位はテンポよく、上位ほどじっくり
-    const mainDur = np.rank === 1 ? 11500 + rand() * 1000
+    const mainDur = (np.rank === 1 ? 11500 + rand() * 1000
                   : np.rank <= 3 ? 9000 + rand() * 1000
                   : np.rank <= 10 ? 6500 + rand() * 800
-                  : 5000 + rand() * 700;
-    const turns = reduced ? 1 : Math.max(3, Math.round(mainDur / 1400));
+                  : 5000 + rand() * 700) * spinScale;   // 「回転時間」のスライダーの倍率
+    const turns = reduced ? 1 : Math.max(5, Math.round(mainDur / 700));
     const landRot = r0 + mod(land - r0, TAU) + TAU * turns;
 
     phases = [];
     if (reduced) {
       phases.push({ from: r0, to: landRot, dur: 1500, ease: easeOutQuart, kind: "main" });
     } else {
-      const back = r0 - seg * 1.2 - 0.15;
+      const back = r0 - Math.min(seg * 1.2, 0.35) - 0.15;   // 人数が少なくマスが大きいときも、逆回転は少しだけにする
       phases.push({ from: r0, to: back, dur: top3 ? 700 : 450, ease: easeInOutSine, kind: "windup" });
       if (fake) {
         const over = landRot + (1 - f + 0.2 + rand() * 0.15) * seg;
@@ -1435,7 +1458,7 @@ body.kiosk .kiosk { min-height: 100%; box-sizing: border-box; align-content: cen
         phases.push({ from: over, to: over, dur: 750, ease: t => t, kind: "hold" });
         phases.push({ from: over, to: landRot, dur: 1400, ease: easeInOutCubic, kind: "back" });
       } else {
-        phases.push({ from: back, to: landRot, dur: mainDur, ease: easeOutQuint, kind: "main" });
+        phases.push({ from: back, to: landRot, dur: mainDur, ease: easeSpin, kind: "main" });
       }
     }
     phaseIdx = 0; phaseStart = performance.now(); lastNow = phaseStart; lastRot = r0;
@@ -1972,6 +1995,25 @@ body.kiosk .kiosk { min-height: 100%; box-sizing: border-box; align-content: cen
   document.getElementById("cancelRedo").addEventListener("click", () => { redoEl.hidden = true; });
   document.getElementById("doRedo").addEventListener("click", doRedo);
   listEl.addEventListener("click", e => { const b = e.target.closest(".redo-target"); if (b) askRedo(+b.dataset.idx); });
+  // ---------- 回転時間 ----------
+  const speedInput = document.getElementById("speedInput");
+  const speedText = document.getElementById("speedText");
+  function renderSpeed() {
+    speedInput.value = spinScale;
+    // ため＋本回転のおおよその秒数（11位以下と1位）
+    const low = Math.round((5350 * spinScale + 450) / 1000), top = Math.round((12000 * spinScale + 700) / 1000);
+    const label = spinScale === 1 ? "標準" : `${spinScale}倍`;
+    speedText.textContent = `${label}（下位 約${low}秒・1位 約${top}秒）` + (reduced ? "　※動きを減らす設定のため約2秒で止まります" : "");
+    speedInput.setAttribute("aria-valuetext", speedText.textContent);
+  }
+  speedInput.addEventListener("input", () => {
+    const v = parseFloat(speedInput.value);
+    if (!(v >= SPEED_MIN && v <= SPEED_MAX)) return;
+    spinScale = v; renderSpeed();
+    try { localStorage.setItem(STORE + "-speed", String(v)); } catch (e) {}
+  });
+  renderSpeed();
+
   const soundBtn = document.getElementById("soundBtn");
   const renderSound = () => { soundBtn.textContent = soundOn ? "🔊 音あり" : "🔇 音なし"; };
   soundBtn.addEventListener("click", () => {
@@ -1992,7 +2034,7 @@ body.kiosk .kiosk { min-height: 100%; box-sizing: border-box; align-content: cen
   }, true);
   document.addEventListener("keydown", e => {
     if ((e.code === "Space" || e.code === "Enter") && view === "draw" && !e.target.closest("button, input, textarea, select, a")) { e.preventDefault(); spin(); }
-    if (e.code === "Escape") { if (!redoEl.hidden) redoEl.hidden = true; else if (!confirmEl.hidden) confirmEl.hidden = true; else if (!resultEl.hidden) resultEl.hidden = true; else if (!reveal.hidden) closeReveal(); }
+    if (e.code === "Escape") { if (!redoEl.hidden) redoEl.hidden = true; else if (!confirmEl.hidden) confirmEl.hidden = true; else if (!resultEl.hidden) resultEl.hidden = true; else if (!reveal.hidden) { const last = !nextPrize(); closeReveal(); if (last) setTimeout(showResult, 250); } }
   });
   new ResizeObserver(resize).observe(box);
 
@@ -2516,7 +2558,7 @@ body.kiosk .kiosk { min-height: 100%; box-sizing: border-box; align-content: cen
   $("wipeAll").addEventListener("click", e => {
     if (spinning || beatTimer || othersSpinning()) return;
     armed(e.currentTarget, "本当にすべて消す？（もう一度押す）", () => {
-      try { [STORE, STORE + "-members", STORE + "-settings", STORE + "-sound"].forEach(k => localStorage.removeItem(k)); } catch (err) {}
+      try { [STORE, STORE + "-members", STORE + "-settings", STORE + "-sound", STORE + "-speed"].forEach(k => localStorage.removeItem(k)); } catch (err) {}
       location.hash = "draw";
       location.reload();
     });
@@ -2534,6 +2576,7 @@ body.kiosk .kiosk { min-height: 100%; box-sizing: border-box; align-content: cen
     const sp = storedSpin; storedSpin = null;
     if (hasRoster()) N = rosterPeople();   // 名簿の人数に合わせる（読み直しただけなので保存はしない）
     try { soundOn = localStorage.getItem(STORE + "-sound") !== "off"; } catch (e) {}
+    loadSpeed(); renderSpeed();   // 回転時間もほかのタブの設定に合わせる
     // ほかのタブで回している途中の当選は、そのタブが決める（このタブで回している当選なら何もしない）
     if (sp && spinSaved && sp.i === spinSaved.i && sp.n === spinSaved.n) otherSpin = null;
     else takeSpin(sp, false);
