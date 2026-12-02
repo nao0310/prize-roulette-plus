@@ -188,8 +188,11 @@ test("最後の当選画面でスペースキーを押すとリザルトが出�
   // 当選画面を Esc で閉じ、250ミリ秒以内にリセットしたとき
   await page.click("#resetBtn"); await page.click("#doReset");
   await h.spinOnce(page);
-  await page.keyboard.press("Escape");
-  await page.click("#resetBtn"); await page.click("#doReset");
+  // Esc から リセット までを、時間を進めずに続けて行う（遅い環境でも 250ミリ秒以内になるように）
+  await page.evaluate(() => {
+    document.dispatchEvent(new KeyboardEvent("keydown", { code: "Escape", key: "Escape", bubbles: true }));
+    document.getElementById("resetBtn").click(); document.getElementById("doReset").click();
+  });
   await page.clock.runFor(500);
   assert.equal(await page.locator("#result").isHidden(), true);
 });
