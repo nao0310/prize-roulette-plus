@@ -1105,8 +1105,24 @@ body.kiosk .kiosk { min-height: 100%; box-sizing: border-box; align-content: cen
   let tension = false, lastBeat = 0, beatPulse = 0, beatTimer = null;
   let lastRot = 0, lastNow = 0, speed = 0;
   const easeOutQuart = t => 1 - Math.pow(1 - t, 4);
-  // 最後の数マスをじわじわ進む時間が長くなる減速（5乗）
-  const easeOutQuint = t => 1 - Math.pow(1 - t, 5);
+  // 本回転の動き：本物のルーレットと同じく、回し始めから「一定の摩擦＋速さに比例する抵抗」で少しずつ遅くなって止まる
+  // （dω/dt = -a - bω）。速いうちは大きく、遅くなるほどゆっくり減速するので、急に止まったり、止まったように見える時間が続いたりしない。
+  // a（摩擦）はマスの大きさから決め、最後の1マスを約0.9秒かけて進むようにする。b は回転の時間と回転量がちょうど合うように計算する
+  const LAST_SEG_SEC = 0.9, TARGET_W = 14;   // 最後の1マスにかける秒数、回し始めの速さの目安（ラジアン/秒 ≒ 2.2回転/秒）
+  const solveUp = (f, target) => { let lo = 1e-6, hi = 5; for (let k = 0; k < 80; k++) { const m = Math.sqrt(lo * hi); if (f(m) < target) lo = m; else hi = m; } return Math.sqrt(lo * hi); };
+  // seg: 1マスの角度、sec: 本回転の秒数、base: 止まる位置に合わせるための最小の回転量。{ angle: 回転量, ease } を返す
+  function spinMotion(seg, sec, base) {
+    const a = Math.min(2 * seg / (LAST_SEG_SEC * LAST_SEG_SEC), 1.2);
+    const angleOf = b => (a / (b * b)) * Math.expm1(b * sec) - a * sec / b;   // 本回転の時間でちょうど止まるときの回転量
+    const b0 = solveUp(b => (a / b) * Math.expm1(b * sec), TARGET_W);
+    let turns = Math.max(0, Math.round((angleOf(b0) - base) / TAU));
+    while (base + turns * TAU <= a * sec * sec / 2 * 1.05) turns++;   // 摩擦だけで止まるより多く回す（b が正になるように）
+    const angle = base + turns * TAU;
+    const b = solveUp(angleOf, angle);
+    const w0 = (a / b) * Math.expm1(b * sec);
+    const pos = t => ((w0 + a / b) / b) * (-Math.expm1(-b * t)) - (a / b) * t;
+    return { angle, ease: p => p >= 1 ? 1 : Math.min(1, pos(p * sec) / angle) };
+  }
   const easeInOutSine = t => -(Math.cos(Math.PI * t) - 1) / 2;
   const easeInOutCubic = t => t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
   let lastTickIdx = -1, kick = 0;
@@ -1388,9 +1404,9 @@ body.kiosk .kiosk { min-height: 100%; box-sizing: border-box; align-content: cen
   // ---------- 抽選 ----------
   const spinBtn = document.getElementById("spinBtn");
   /*
-    演出の流れ（合計 約10〜13秒、3位以上はさらに約2秒長い）
+    演出の流れ（11位以下は約6秒、4〜10位は約7.5秒、2・3位は約10.5秒、1位は約13秒）
      1. ため   : 少し逆回転して力をためる
-     2. 本回転 : 一気に加速し、最後の数秒はじわじわ1マスずつ進む
+     2. 本回転 : 一気に加速し、そこから少しずつ遅くなって、最後の1マスは約0.9秒かけて止まる
      3. 寸止め : 4割は「当たりのマスにギリギリ入って」止まる
      4. 一拍   : 止まってから0.65秒の沈黙のあと発表
   */
@@ -1416,18 +1432,19 @@ body.kiosk .kiosk { min-height: 100%; box-sizing: border-box; align-content: cen
             : rand() < 0.4 ? 0.06 + rand() * 0.14 : 0.3 + rand() * 0.4;
     const land = -(winIdx + 1 - f) * seg;
     // 回転の長さは順位で変える（人数には関係なく一定）。下位はテンポよく、上位ほどじっくり
-    const mainDur = np.rank === 1 ? 11500 + rand() * 1000
+    const mainDur = (np.rank === 1 ? 11500 + rand() * 1000
                   : np.rank <= 3 ? 9000 + rand() * 1000
                   : np.rank <= 10 ? 6500 + rand() * 800
-                  : 5000 + rand() * 700;
-    const turns = reduced ? 1 : Math.max(3, Math.round(mainDur / 1400));
-    const landRot = r0 + mod(land - r0, TAU) + TAU * turns;
+                  : 5000 + rand() * 700);
 
     phases = [];
     if (reduced) {
+      const landRot = r0 + mod(land - r0, TAU) + TAU;
       phases.push({ from: r0, to: landRot, dur: 1500, ease: easeOutQuart, kind: "main" });
     } else {
-      const back = r0 - seg * 1.2 - 0.15;
+      const back = r0 - Math.min(seg * 1.2, 0.35) - 0.15;   // 人数が少なくマスが大きいときも、逆回転は少しだけにする
+      const motion = spinMotion(seg, mainDur / 1000, mod(land - back, TAU));
+      const landRot = back + motion.angle;
       phases.push({ from: r0, to: back, dur: top3 ? 700 : 450, ease: easeInOutSine, kind: "windup" });
       if (fake) {
         const over = landRot + (1 - f + 0.2 + rand() * 0.15) * seg;
@@ -1435,7 +1452,7 @@ body.kiosk .kiosk { min-height: 100%; box-sizing: border-box; align-content: cen
         phases.push({ from: over, to: over, dur: 750, ease: t => t, kind: "hold" });
         phases.push({ from: over, to: landRot, dur: 1400, ease: easeInOutCubic, kind: "back" });
       } else {
-        phases.push({ from: back, to: landRot, dur: mainDur, ease: easeOutQuint, kind: "main" });
+        phases.push({ from: back, to: landRot, dur: mainDur, ease: motion.ease, kind: "main" });
       }
     }
     phaseIdx = 0; phaseStart = performance.now(); lastNow = phaseStart; lastRot = r0;
@@ -1992,7 +2009,7 @@ body.kiosk .kiosk { min-height: 100%; box-sizing: border-box; align-content: cen
   }, true);
   document.addEventListener("keydown", e => {
     if ((e.code === "Space" || e.code === "Enter") && view === "draw" && !e.target.closest("button, input, textarea, select, a")) { e.preventDefault(); spin(); }
-    if (e.code === "Escape") { if (!redoEl.hidden) redoEl.hidden = true; else if (!confirmEl.hidden) confirmEl.hidden = true; else if (!resultEl.hidden) resultEl.hidden = true; else if (!reveal.hidden) closeReveal(); }
+    if (e.code === "Escape") { if (!redoEl.hidden) redoEl.hidden = true; else if (!confirmEl.hidden) confirmEl.hidden = true; else if (!resultEl.hidden) resultEl.hidden = true; else if (!reveal.hidden) { const last = !nextPrize(); closeReveal(); if (last) setTimeout(showResult, 250); } }
   });
   new ResizeObserver(resize).observe(box);
 

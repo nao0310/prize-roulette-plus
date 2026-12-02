@@ -92,8 +92,8 @@ test("名前の表示オン／オフ：当選画面・一覧・結果", async ()
   assert.equal((await h.listState(t.page))[0].who, "");
   await h.spinOnce(t.page);
   assert.equal(await t.page.locator("#revealWho").isHidden(), true);
-  await h.closeReveal(t.page);
-  await t.page.click("#resultBtn");
+  await h.closeReveal(t.page);   // 最後の景品なので、閉じるとリザルトが開く
+  await t.page.waitForSelector("#result:not([hidden])");
   assert.equal(await t.page.locator("#result .who").count(), 0);
   // 名簿画面（スタッフ用）には名前が出る
   await t.page.evaluate(() => location.hash = "members");
