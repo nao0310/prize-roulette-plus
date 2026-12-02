@@ -980,6 +980,9 @@ body.kiosk .kiosk { min-height: 100%; box-sizing: border-box; align-content: cen
   const SPIN_KEY = STORE + "-spin";
   // 回し始めてからこの時間がたっても止まった記録がなければ、回していたタブは閉じられたとみなす（回転は長くても15秒ほど）
   const SPIN_STALE_MS = 30000;
+  // 回しているタブは、回っている間2秒ごとにこの印の時刻を更新する（タブが裏に回ってアニメーションが止まっていても、
+  // 「閉じられた」とみなされないように。景品などの保存データとは別のキーにして、ほかのタブの表示を作り直させない）
+  const BEAT_KEY = STORE + "-beat";
   const spinFresh = sp => { const age = Date.now() - (sp.at || 0); return age >= -5000 && age < SPIN_STALE_MS; };
   // ほかのタブでルーレットが回っている途中か（その間は、このタブでも「抽選の途中」と同じく変更できないようにする）
   const othersSpinning = () => !!otherSpin && spinFresh(otherSpin);
@@ -1016,7 +1019,7 @@ body.kiosk .kiosk { min-height: 100%; box-sizing: border-box; align-content: cen
         if (st.numbering === "seq" || st.numbering === "random") settings.numbering = st.numbering;
         const a = parseInt(st.start, 10), c = parseInt(st.capacity, 10);
         if (a >= 1 && a <= MAX_PEOPLE) settings.start = a;
-        if (c >= 1) settings.capacity = Math.min(MAX_PEOPLE - settings.start + 1, c);
+        if (c >= 1) settings.capacity = Math.min(MAX_PEOPLE, c);   // 番号の範囲（${MAX_PEOPLE}番まで）は numRange() で切る
         if (typeof st.open === "boolean") settings.open = st.open;
         if (typeof st.showNames === "boolean") settings.showNames = st.showNames;
         if ([5, 10, 15, 30].includes(+st.resetSec)) settings.resetSec = +st.resetSec;
@@ -1070,7 +1073,10 @@ body.kiosk .kiosk { min-height: 100%; box-sizing: border-box; align-content: cen
           const ps = s.pendingSpin;
           if (ps && typeof ps === "object") {
             const i = remap.get(Number(ps.i)), n = Number(ps.n);
-            if (i != null && wins[i] == null && isNum(n) && !used.has(n) && !absent.includes(n)) storedSpin = { i, n, at: Number(ps.at) || 0 };
+            if (i != null && wins[i] == null && isNum(n) && !used.has(n) && !absent.includes(n)) {
+              storedSpin = { i, n, at: Number(ps.at) || 0, t: Number(ps.t) || 0 };
+              try { const bt = JSON.parse(localStorage.getItem(BEAT_KEY) || "null"); if (bt && bt.i === ps.i && bt.n === ps.n) storedSpin.at = Math.max(storedSpin.at, Number(bt.at) || 0); } catch (e) {}
+            }
           }
         } else if (Array.isArray(s.drawn)) legacyDrawn = [...new Set(s.drawn.map(Number))].filter(n => isNum(n) && n <= N);
       }
@@ -1086,15 +1092,36 @@ body.kiosk .kiosk { min-height: 100%; box-sizing: border-box; align-content: cen
   const seqIndex = j => order === "top" ? j : total() - 1 - j;
   if (legacyDrawn) legacyDrawn.slice(0, total()).forEach((num, k) => { const i = seqIndex(k); wins[i] = num; drawOrder.push(i); });
   const drawnCount = () => Object.keys(wins).length;
-  // まだ当選者が決まっていない景品のうち、抽選順でいちばん先のもの（回し直しの景品もここに戻ってくる）
+  // まだ当選していなくて、抽選に使える番号の数（当選した番号・当選者なしで外した番号を除く）
+  function availCount() {
+    const used = new Set([...Object.values(wins), ...absent].map(Number));
+    if (hasRoster()) return Object.keys(roster).filter(k => !used.has(+k)).length;
+    let c = N; used.forEach(n => { if (n >= 1 && n <= N) c--; });
+    return c;
+  }
+  // 抽選する景品（まだ当選者が決まっていないもの）。回し直しで番号が足りなくなったときは、上の順位を優先する
+  // （下位から抽選していても、1位などが番号切れで抽選できなくなることはない。足りない分は下の順位が「当選者なし」になる）
+  function drawableSet() {
+    const undrawn = [];
+    for (let i = 0; i < total(); i++) if (wins[i] == null) undrawn.push(i);
+    return new Set(undrawn.slice(0, Math.max(0, availCount())));
+  }
+  // 抽選する景品のうち、抽選順でいちばん先のもの（回し直しの景品もここに戻ってくる）
   function nextIdx() {
-    for (let j = 0; j < total(); j++) { const i = seqIndex(j); if (wins[i] == null) return i; }
+    const ok = drawableSet();
+    for (let j = 0; j < total(); j++) { const i = seqIndex(j); if (wins[i] == null && ok.has(i)) return i; }
     return -1;
   }
+  // 番号が足りず、当選者なしのまま終わる景品の数
+  const skippedCount = () => Math.max(0, total() - drawnCount() - drawableSet().size);
   const nextPrize = () => { const i = nextIdx(); return i >= 0 ? prizes[i] : null; };
   const busy = () => drawnCount() > 0 || absent.length > 0;
   // 保存データにあった「回し始めた時点の当選」が今の状態で使えるか：抽選順で次の景品で、番号が抽選の対象に入っていて、まだ出ていないこと
-  const validSpin = sp => !!sp && prizes[sp.i] != null && wins[sp.i] == null && nextIdx() === sp.i &&
+  // 抽選する景品の数が t のときに、抽選順で次になる景品
+  const nextIdxAt = t => { for (let j = 0; j < t; j++) { const i = order === "top" ? j : t - 1 - j; if (wins[i] == null) return i; } return -1; };
+  // （回している間に受付で人が増えて抽選する景品が増え、次の景品が変わっても、回し始めた時点で次だった景品なら使う）
+  const validSpin = sp => !!sp && prizes[sp.i] != null && wins[sp.i] == null && sp.i < total() &&
+    (nextIdx() === sp.i || (sp.t > 0 && sp.t <= prizes.length && nextIdxAt(sp.t) === sp.i)) &&
     inPool(sp.n) && !Object.values(wins).includes(sp.n) && !absent.includes(sp.n);
   let spinIdx = -1, revealIdx = -1;
 
@@ -1422,9 +1449,10 @@ body.kiosk .kiosk { min-height: 100%; box-sizing: border-box; align-content: cen
     const n = wheelNums.length, seg = TAU / n;
     winIdx = Math.floor(rand() * n);
     // 当選番号は回し始めた時点で決まっているので、ここで保存しておく（回っている途中で再読み込みしても引き直しにならないように）
-    spinSaved = { i: spinIdx, n: wheelNums[winIdx], at: Date.now() };
+    spinSaved = { i: spinIdx, n: wheelNums[winIdx], at: Date.now(), t: total() };
     try { sessionStorage.setItem(SPIN_KEY, "1"); } catch (e) {}
     save();
+    startSpinBeat();
     const r0 = rotation;
     const top3 = np.rank <= 3;
     const fake = false;   // 行き過ぎて戻ってくる演出は使わない（常に前に進んで止まる）
@@ -1468,7 +1496,27 @@ body.kiosk .kiosk { min-height: 100%; box-sizing: border-box; align-content: cen
     if (reduced) whoosh();
   }
 
+  // 回っている間の見張り：2秒ごとに「回している印」を更新する。タブが裏に回ってアニメーションが止まったときは、
+  // 回し終わる時刻を過ぎたところでここから止める（当選を書き込み、ほかのタブを待たせ続けないように）
+  let spinBeat = null;
+  function startSpinBeat() {
+    clearInterval(spinBeat);
+    const beat = () => {
+      if (!spinSaved) { stopSpinBeat(); return; }
+      try { localStorage.setItem(BEAT_KEY, JSON.stringify({ i: spinSaved.i, n: spinSaved.n, at: Date.now() })); } catch (e) {}
+      if (spinning && performance.now() > spinStartMs + spinTotalMs + 300) {
+        rotation = phases[phases.length - 1].to; phaseIdx = phases.length; finishSpin();
+      }
+    };
+    beat();
+    spinBeat = setInterval(beat, 2000);
+  }
+  function stopSpinBeat() {
+    clearInterval(spinBeat); spinBeat = null;
+    try { localStorage.removeItem(BEAT_KEY); } catch (e) {}
+  }
   function finishSpin() {
+    if (!spinning) return;
     spinning = false;
     stopBgm();
     tension = false;
@@ -1485,13 +1533,19 @@ body.kiosk .kiosk { min-height: 100%; box-sizing: border-box; align-content: cen
       document.body.classList.remove("is-spinning");
       // 回っている間にほかのタブで変わった名簿などを、先に読み直してから当選を書き込む（古い内容で相手の変更を上書きしないように）
       if (syncWaiting) applySync();
-      spinSaved = null;
+      spinSaved = null; stopSpinBeat();
       try { sessionStorage.removeItem(SPIN_KEY); } catch (e) {}
       if (wins[spinIdx] == null && prizes[spinIdx] && !Object.values(wins).includes(num) && !absent.includes(num)) { wins[spinIdx] = num; drawOrder.push(spinIdx); }
       save();
       renderPlus();
       renderSide();
-      if (wins[spinIdx] !== num) { closeReveal(); return; }   // 読み直した内容では書き込めないとき（通常は起きない）
+      if (wins[spinIdx] !== num) {   // 読み直した内容では書き込めないとき（ほかのタブでほぼ同時に回して、先に決まったときなど）
+        closeReveal();
+        const el = document.getElementById("joinMsg");
+        el.textContent = "ほかのタブの抽選が先に決まったため、この回転は取り消しました。もう一度回してください";
+        el.hidden = false;
+        return;
+      }
       showReveal(num, spinIdx);
     }, reduced ? 0 : 650);
   }
@@ -1545,7 +1599,7 @@ body.kiosk .kiosk { min-height: 100%; box-sizing: border-box; align-content: cen
   let revealNum = null, revealNote = "";
   function revealTexts() {
     const np = nextPrize();
-    document.getElementById("revealCount").textContent = revealNote || (!np ? "すべての景品の抽選が終わりました！" : `${drawnCount()} / ${total()} 本目`);
+    document.getElementById("revealCount").textContent = revealNote || (!np ? (skippedCount() ? "抽選できる番号がなくなったので、抽選を終わります" : "すべての景品の抽選が終わりました！") : `${drawnCount()} / ${total()} 本目`);
     document.getElementById("nextBtn").textContent = np ? `次の ${np.rank}位 を回す` : "結果発表へ";
   }
   function closeReveal() {
@@ -1564,8 +1618,14 @@ body.kiosk .kiosk { min-height: 100%; box-sizing: border-box; align-content: cen
     const last = !nextPrize();
     if (e.target.id === "nextBtn" && !last) { e.stopPropagation(); spin(); return; }
     closeReveal();
-    if (last) setTimeout(showResult, 250);   // 全部出たらリザルトへ
+    if (last) showResultSoon();   // 全部出たらリザルトへ
   });
+  // 当選画面を閉じてから少し待ってリザルトを出す（その間にリセットされたら出さない）
+  let resultTimer = null;
+  function showResultSoon() {
+    clearTimeout(resultTimer);
+    resultTimer = setTimeout(() => { resultTimer = null; if (drawnCount() && !nextPrize()) showResult(); }, 250);
+  }
 
   // ---------- リザルト ----------
   const resultEl = document.getElementById("result");
@@ -1573,7 +1633,7 @@ body.kiosk .kiosk { min-height: 100%; box-sizing: border-box; align-content: cen
     const el = document.createElement(big ? "div" : "li");
     el.className = "rcard" + (big ? " big" : "") + (p.rank <= 3 ? ` r${p.rank}` : "");
     el.innerHTML = `<span class="rk">${esc(p.rank)}<small>位</small></span>` +
-      (num ? `<span class="ball-sm${num >= 100 ? " three" : ""}" style="--c:${colorOf(num)}">${num}</span>` : `<span class="empty-num" aria-label="未抽選"></span>`) +
+      (num ? `<span class="ball-sm${num >= 100 ? " three" : ""}" style="--c:${colorOf(num)}">${num}</span>` : `<span class="empty-num" aria-label="${nextPrize() ? "未抽選" : "当選者なし"}"></span>`) +
       `<span class="nm">${esc(p.name)}${whoOf(num) ? `<span class="who">${esc(whoOf(num))} さん</span>` : ""}</span>`;
     return el;
   }
@@ -1679,7 +1739,8 @@ body.kiosk .kiosk { min-height: 100%; box-sizing: border-box; align-content: cen
     const np = nextPrize();
     document.getElementById("nextTitle").textContent = np ? "次の景品" : "抽選終了";
     document.getElementById("nextRank").innerHTML = np ? `${esc(np.rank)}<small>位</small>` : "END";
-    document.getElementById("nextName").textContent = np ? np.name : prizes.length ? "すべての景品の当選番号が決まりました" : "「景品」タブで景品を登録してください";
+    document.getElementById("nextName").textContent = np ? np.name : !prizes.length ? "「景品」タブで景品を登録してください"
+      : skippedCount() ? "抽選できる番号がなくなりました" : "すべての景品の当選番号が決まりました";
     fitNextName();
     layoutList();
 
@@ -1740,29 +1801,42 @@ body.kiosk .kiosk { min-height: 100%; box-sizing: border-box; align-content: cen
     loadBtn.title = locked ? "抽選の途中は変更できません。リセットしてから操作してください" : "";
   }
 
-  // 1行目などに「順位」「景品」の見出しがあればその列を、なければA列=順位・B列=景品名として読む
+  // 景品名をそろえる（前後の空白を取り、改行や続いた空白は1つの空白に、60文字まで）。保存・読み込み・編集のどこでも同じにする
+  const normName = v => String(v ?? "").trim().replace(/\s+/g, " ").slice(0, 60);
+  // 1行目などに「順位」「景品名」の見出しがあればその列を、なければA列=順位・B列=景品名として読む
+  // （1列だけのファイルは、その列を景品名として上から順に読む）
   function parseRows(rows) {
-    let start = 0, rankCol = 0, nameCol = 1;
-    for (let r = 0; r < Math.min(rows.length, 10); r++) {
-      const row = (rows[r] || []).map(v => String(v ?? "").trim());
-      // 見出し行の条件：数字だけのセルがなく、「順位」「景品名」などの短い見出し語がある
-      // （「景品詰め合わせ」のような景品名を見出しと誤認しないよう、見出し語は短いものに限る）
-      if (row.some(v => /^\d+$/.test(v))) continue;
-      const rc = row.findIndex(v => /^(順位|順番|位|ランク|rank|no\.?|#)$/i.test(v));
-      const nc = row.findIndex(v => v.length <= 8 && /^(景品|賞品|商品|品名|prize|name)/i.test(v));
-      if (rc >= 0 || nc >= 0) {
-        rankCol = rc;   // 見出しに順位の列がなければ順位は読まない（行の順のまま。景品名の中の数字を順位にしない）
-        nameCol = nc >= 0 ? nc : (rankCol === 0 ? 1 : 0);
-        start = r + 1;
-        break;
+    const RANK_HEAD = /^(順位|順番|位|等|ランク|rank|no\.?|#)$/i;
+    const NAME_HEAD = /^(景品|景品名|賞品|賞品名|商品|商品名|品名|品物|景品の名前|景品内容|内容|prize|prizes|prize name|item|name)$/i;
+    // 「1」「1位」「第1位」「1等」のような順位らしいセル（見出しの行ではない）
+    const rankLike = v => /^\D{0,3}\d+\D{0,3}$/.test(v);
+    const head = rows.slice(0, 10).map(r => (r || []).map(v => String(v ?? "").trim()));
+    const find = row => ({ rc: row.findIndex(v => RANK_HEAD.test(v)), nc: row.findIndex(v => NAME_HEAD.test(v)) });
+    let start = 0, rankCol = 0, nameCol = 1, found = -1;
+    // 「順位」と「景品名」の両方がある行 → 「景品名」だけの行 →「順位」だけの行 の順に探す（表題の行「景品一覧」などは見出しにしない）
+    for (const want of ["both", "name", "rank"]) {
+      for (let r = 0; r < head.length && found < 0; r++) {
+        const row = head[r];
+        if (row.some(rankLike)) continue;
+        const { rc, nc } = find(row);
+        if ((want === "both" && rc >= 0 && nc >= 0) || (want === "name" && nc >= 0) || (want === "rank" && rc >= 0)) {
+          found = r; rankCol = rc;   // 見出しに順位の列がなければ順位は読まない（行の順のまま。景品名の中の数字を順位にしない）
+          nameCol = nc >= 0 ? nc : (rc === 0 ? 1 : 0);
+        }
       }
+      if (found >= 0) break;
+    }
+    if (found >= 0) start = found + 1;
+    else if (rows.every(r => (r || []).filter(v => String(v ?? "").trim()).length <= 1)) {
+      // 見出しがなく、どの行も1列だけ：景品名だけが並んだファイル（順位は上から順）
+      rankCol = -1; nameCol = -1;
     }
     const list = [];
     for (let r = start; r < rows.length; r++) {
       const row = rows[r] || [];
-      const name = String(row[nameCol] ?? "").trim();
+      const name = normName(nameCol >= 0 ? row[nameCol] : row.find(v => String(v ?? "").trim()));
       if (!name) continue;
-      const m = String(row[rankCol] ?? "").match(/\d+/);
+      const m = rankCol >= 0 ? String(row[rankCol] ?? "").match(/\d+/) : null;
       list.push({ rank: m ? parseInt(m[0], 10) : NaN, name });
     }
     list.forEach((p, i) => { if (isNaN(p.rank)) p.rank = i + 1; });
@@ -1789,17 +1863,18 @@ body.kiosk .kiosk { min-height: 100%; box-sizing: border-box; align-content: cen
 
   // 名簿の読み取り：「番号」「名前」の見出しがあればその列、なければA列=番号・B列=名前
   function parseRoster(rows) {
-    let start = 0, numCol = 0, nameCol = 1, kindCol = -1;
+    let start = 0, numCol = 0, nameCol = 1, kindCol = -1, timeCol = -1;
     for (let r = 0; r < Math.min(rows.length, 10); r++) {
       const row = (rows[r] || []).map(v => String(v ?? "").trim());
       if (row.some(v => /^\d+$/.test(v))) continue;
       const nc = row.findIndex(v => /^(番号|参加番号|受付番号|整理番号|抽選番号|no\.?|id|#)$/i.test(v));
       const mc = row.findIndex(v => v.length <= 10 && /^(名前|氏名|お名前|表示名|ニックネーム|name)/i.test(v));
       const kc = row.findIndex(v => /^(種別|区分|kind)$/i.test(v));
+      const tc = row.findIndex(v => /^(受付時刻|受付日時|時刻|time)$/i.test(v));
       if (nc >= 0 || mc >= 0) {
         if (nc >= 0) numCol = nc;
         nameCol = mc >= 0 ? mc : (numCol === 0 ? 1 : 0);
-        kindCol = kc;
+        kindCol = kc; timeCol = tc;
         start = r + 1;
         break;
       }
@@ -1815,16 +1890,23 @@ body.kiosk .kiosk { min-height: 100%; box-sizing: border-box; align-content: cen
       const kraw = kindCol >= 0 ? String(row[kindCol] ?? "") : "";
       const kind = !name ? "none" : /ニック|nick/i.test(kraw) ? "nick" : "name";
       if (names[n] != null) dup++; else count++;
-      names[n] = { name: kind === "none" ? "" : name, kind, at: 0 };
+      // 受付時刻（書き出したCSVの「2026/12/02 10:05」の形）。読めなければ空のまま
+      const tm = timeCol >= 0 ? String(row[timeCol] ?? "").trim().match(/^(\d{4})[\/-](\d{1,2})[\/-](\d{1,2})(?:\s+(\d{1,2}):(\d{2}))?/) : null;
+      const at = tm ? new Date(+tm[1], +tm[2] - 1, +tm[3], +(tm[4] || 0), +(tm[5] || 0)).getTime() || 0 : 0;
+      names[n] = { name: kind === "none" ? "" : name, kind, at };
     }
     return { names, count, dup };
   }
 
   async function loadFile(file) {
     if (typeof XLSX === "undefined") { setMsg("Excelを読む部品を読み込めませんでした。ページを再読み込みしてから、もう一度試してください。", true); return; }
+    // ファイルを選んでいる間に、このタブやほかのタブで抽選が始まったときは読み込まない（当選が消えないように）
+    const lockedMsg = () => setMsg("抽選の途中は景品を変更できません。リセットしてから読み込んでください。", true);
+    if (isLocked()) { lockedMsg(); return; }
     try {
       // 名簿と同じく、セルを文字のまま読む（「3/4」が日付の数値に、「0012」が 12 に変わらないように）
       const list = parseRows(await readRows(file));
+      if (isLocked()) { lockedMsg(); return; }
       if (!list.length) { setMsg("景品が見つかりませんでした。A列に順位、B列に景品名を入れたファイルを選んでください。", true); return; }
       prizes = list.map((p, i) => ({ rank: i + 1, name: p.name })); isDummy = false; wins = {}; drawOrder = []; absent = [];
       save(); rebuildWheel(); renderSide(); renderPlus();
@@ -1864,7 +1946,7 @@ body.kiosk .kiosk { min-height: 100%; box-sizing: border-box; align-content: cen
   }
   // 名簿があるときは、参加人数を名簿の人数に合わせる（抽選の途中はルーレットを変えられないので、リセット時に合わせる）
   function syncPeopleToRoster() {
-    if (!hasRoster()) return;
+    if (!hasRoster() || busy()) return;   // 抽選の途中は変えない（当選番号の玉の色が変わらないように）。リセットで合わせる
     const t = rosterPeople();
     if (t === N) return;
     N = t;
@@ -1877,14 +1959,21 @@ body.kiosk .kiosk { min-height: 100%; box-sizing: border-box; align-content: cen
       const { names, count, dup } = parseRoster(await readRows(file));
       if (!count) { renderRoster("名簿が見つかりませんでした。A列に番号、B列に名前を入れたCSVを選んでください。", true); return; }
       if (busy()) { renderRoster("抽選の途中は名簿を読み込めません（今の名簿が置き換わるため）。追加の人は「受付」や下の「手で追加」から登録してください。", true); return; }
+      const before = Object.keys(members).length;
       members = names; rosterFile = file.name;
       membersChanged(); if (!resultEl.hidden) showResult();
-      renderRoster(dup ? `名簿：${count}人分を読み込みました（同じ番号が${dup}件あったので、後の行の名前を使います）。この端末の中だけで使い、送信しません` : "");
+      renderRoster(`名簿：「${file.name}」から${count}人を読み込みました` + (before ? `（それまでの名簿${before}人と置き換えました）` : "") +
+        (dup ? `。同じ番号が${dup}件あったので、後の行の名前を使います` : "") + "。この端末の中だけで使い、送信しません");
     } catch (e) {
       renderRoster("名簿を読み込めませんでした。CSV（または.xlsx）のファイルか確認してください。", true);
     }
   }
-  document.getElementById("rosterBtn").addEventListener("click", () => rosterInput.click());
+  document.getElementById("rosterBtn").addEventListener("click", e => {
+    const n = Object.keys(members).length;
+    if (!n) { rosterInput.click(); return; }
+    // 受付で登録した人などが消えないよう、置き換えることを確かめる（2回押しで実行）
+    armed(e.currentTarget, `今の名簿${n}人を置き換えます（もう一度押す）`, () => rosterInput.click());
+  });
   rosterInput.addEventListener("change", () => { const f = rosterInput.files[0]; if (f) loadRoster(f); rosterInput.value = ""; });
   rosterClear.addEventListener("click", () => {
     if (spinning || beatTimer || othersSpinning()) return;
@@ -1957,6 +2046,7 @@ body.kiosk .kiosk { min-height: 100%; box-sizing: border-box; align-content: cen
   document.getElementById("cancelReset").addEventListener("click", () => { confirmEl.hidden = true; });
   document.getElementById("doReset").addEventListener("click", () => {
     if (othersSpinning()) { confirmEl.hidden = true; return; }
+    clearTimeout(resultTimer); resultTimer = null;
     confirmEl.hidden = true; reveal.hidden = true; resultEl.hidden = true; pending = null; winIdx = -1;
     wins = {}; drawOrder = []; absent = []; otherSpin = null; save(); syncPeopleToRoster(); wheelDirty = false; rebuildWheel(); renderSide(); renderPlus();
   });
@@ -1968,8 +2058,15 @@ body.kiosk .kiosk { min-height: 100%; box-sizing: border-box; align-content: cen
     if (spinning || beatTimer || othersSpinning() || wins[idx] == null) return;
     redoIdx = idx;
     const p = prizes[idx];
-    document.getElementById("redoText").textContent =
-      `${p.rank}位「${p.name}」の ${wins[idx]}番${whoOf(wins[idx]) ? `（${whoOf(wins[idx])} さん）` : ""} を当選者なしとして外し、${p.rank}位をもう一度抽選しますか？（外した番号はこのあと出ません）`;
+    // 外したあとに抽選する景品と、使える番号の数（外す番号は当選済みなので、使える番号の数は変わらない）
+    const undrawn = [];
+    for (let i = 0; i < total(); i++) if (wins[i] == null || i === idx) undrawn.push(i);
+    const lost = undrawn.slice(Math.max(0, availCount()));   // 番号が足りず、当選者なしになる景品（下の順位から）
+    const who = `${wins[idx]}番${whoOf(wins[idx]) ? `（${whoOf(wins[idx])} さん）` : ""}`;
+    document.getElementById("redoText").textContent = !lost.length
+      ? `${p.rank}位「${p.name}」の ${who} を当選者なしとして外し、${p.rank}位をもう一度抽選しますか？（外した番号はこのあと出ません）`
+      : `${p.rank}位「${p.name}」の ${who} を当選者なしとして外しますか？ 抽選に使える番号が足りないため、` +
+        `${lost.map(i => prizes[i].rank + "位").join("・")}は当選者なしになります（上の順位を優先して抽選します）`;
     redoEl.hidden = false;
     document.getElementById("doRedo").focus({ preventScroll: true });
   }
@@ -1984,7 +2081,8 @@ body.kiosk .kiosk { min-height: 100%; box-sizing: border-box; align-content: cen
     absent.push(num);
     wheelNums = wheelNums.filter(n => n !== num);
     save(); renderSide(); renderPlus();
-    setTimeout(spin, 300);   // すぐに同じ景品で回し直す
+    if (nextIdx() === idx) setTimeout(spin, 300);   // すぐに同じ景品で回し直す（番号が足りず当選者なしになったときは回さない）
+    else if (!nextPrize() && drawnCount()) showResultSoon();
   }
   document.getElementById("cancelRedo").addEventListener("click", () => { redoEl.hidden = true; });
   document.getElementById("doRedo").addEventListener("click", doRedo);
@@ -2008,8 +2106,12 @@ body.kiosk .kiosk { min-height: 100%; box-sizing: border-box; align-content: cen
     if (e.key === "Enter") e.preventDefault();   // 変換中のほかのキー（Process）は日本語入力を妨げないよう止めない
   }, true);
   document.addEventListener("keydown", e => {
-    if ((e.code === "Space" || e.code === "Enter") && view === "draw" && !e.target.closest("button, input, textarea, select, a")) { e.preventDefault(); spin(); }
-    if (e.code === "Escape") { if (!redoEl.hidden) redoEl.hidden = true; else if (!confirmEl.hidden) confirmEl.hidden = true; else if (!resultEl.hidden) resultEl.hidden = true; else if (!reveal.hidden) { const last = !nextPrize(); closeReveal(); if (last) setTimeout(showResult, 250); } }
+    if ((e.code === "Space" || e.code === "Enter") && view === "draw" && !e.target.closest("button, input, textarea, select, a")) {
+      e.preventDefault();
+      if (!reveal.hidden && !nextPrize() && redoEl.hidden) { closeReveal(); showResultSoon(); }   // 最後の当選画面からはリザルトへ
+      else spin();
+    }
+    if (e.code === "Escape") { if (!redoEl.hidden) redoEl.hidden = true; else if (!confirmEl.hidden) confirmEl.hidden = true; else if (!resultEl.hidden) resultEl.hidden = true; else if (!reveal.hidden) { const last = !nextPrize(); closeReveal(); if (last) showResultSoon(); } }
   });
   new ResizeObserver(resize).observe(box);
 
@@ -2058,6 +2160,8 @@ body.kiosk .kiosk { min-height: 100%; box-sizing: border-box; align-content: cen
   const VIEWS = ["draw", "prizes", "reception", "members", "data"];
   let view = "draw";
   const KIND_LABEL = { name: "名前", nick: "ニックネーム", none: "入力しない" };
+  // 名前を比べる・探すときだけ、空白をなくし、全角・半角（カタカナを含む）と大文字・小文字をそろえる（保存する名前は入力どおり）
+  const sameName = v => String(v ?? "").normalize("NFKC").replace(/\s+/g, "").toLowerCase();
   const memberLabel = m => (m && m.kind !== "none") ? m.name : "";
   const nameFor = n => (n != null && members[n]) ? memberLabel(members[n]) : "";
   const pad = n => String(n).padStart(2, "0");
@@ -2084,7 +2188,7 @@ body.kiosk .kiosk { min-height: 100%; box-sizing: border-box; align-content: cen
     const h = location.hash.replace("#", "");
     let v = VIEWS.includes(h) ? h : "draw";
     if (document.body.classList.contains("kiosk") && v !== "reception") { location.replace("#reception"); return; }   // 受付モード中は受付画面から動かさない
-    if (document.body.classList.contains("present")) v = "draw";
+    if (document.body.classList.contains("present") && v !== "draw") { location.replace("#draw"); return; }
     // ルーレットが回っている間は、ほかの画面に移らない（止まってから移る）
     if ((spinning || beatTimer) && v !== "draw") { location.replace("#draw"); return; }
     // ほかの画面に移るときは、当選画面・結果・確認の表示を閉じる（別の画面の上に残らないように）
@@ -2115,6 +2219,8 @@ body.kiosk .kiosk { min-height: 100%; box-sizing: border-box; align-content: cen
   // 景品の編集
   // ======================================================================
   const prizeEdit = $("prizeEdit");
+  let prizeEditStale = false;
+  prizeEdit.addEventListener("focusout", () => setTimeout(() => { if (prizeEditStale) renderPrizes(); }, 0));
   function prizesChanged() {
     isDummy = false;
     prizes.forEach((p, i) => { p.rank = i + 1; });   // 並び順＝順位
@@ -2127,15 +2233,16 @@ body.kiosk .kiosk { min-height: 100%; box-sizing: border-box; align-content: cen
     $("prizeEmpty").hidden = prizes.length > 0;
     $("prizeAddBtn").disabled = locked; $("prizeBulkBtn").disabled = locked;
     $("prizeClear").disabled = locked || !prizes.length;
-    // 入力中の欄があるときは作り直さない（入力が消えないように）
-    if (prizeEdit.contains(document.activeElement) && document.activeElement.tagName === "INPUT") return;
+    // 入力中の欄があるときは作り直さない（入力が消えないように）。入力が終わったら作り直す
+    if (prizeEdit.contains(document.activeElement) && document.activeElement.tagName === "INPUT") { prizeEditStale = true; return; }
+    prizeEditStale = false;
     prizeEdit.innerHTML = "";
     prizes.forEach((p, i) => {
       const li = document.createElement("li");
       li.className = "erow" + (i < 3 ? ` r${i + 1}` : "");
       const num = wins[i];
       li.innerHTML = `<span class="rk">${i + 1}<small>位</small></span>` +
-        `<input class="text" type="text" maxlength="60" value="${esc(p.name)}" aria-label="${i + 1}位の景品名" data-i="${i}">` +
+        `<input class="text" type="text" maxlength="60" value="${esc(p.name)}" aria-label="${i + 1}位の景品名" data-i="${i}" data-orig="${esc(p.name)}" data-count="${prizes.length}">` +
         `<span class="ebtns">` +
         (num ? `<span class="ball-sm${num >= 100 ? " three" : ""}" style="--c:${colorOf(num)}" title="当選番号">${num}</span>` : "") +
         `<button type="button" class="chip mini" data-act="up" data-i="${i}" ${locked || i === 0 ? "disabled" : ""} aria-label="${i + 1}位を上へ">▲</button>` +
@@ -2147,15 +2254,21 @@ body.kiosk .kiosk { min-height: 100%; box-sizing: border-box; align-content: cen
   }
   prizeEdit.addEventListener("change", e => {
     const inp = e.target.closest("input[data-i]"); if (!inp) return;
-    const i = +inp.dataset.i, v = inp.value.trim().replace(/\s+/g, " ").slice(0, 60);
+    const i = +inp.dataset.i, v = normName(inp.value);
     if (!prizes[i]) return;
+    // 入力している間に、ほかのタブやファイルの読み込みで景品が変わっていたら書き換えない（別の景品を上書きしないように）
+    if (prizes[i].name !== inp.dataset.orig || prizes.length !== +inp.dataset.count) {
+      setMsg("入力している間に景品が変わったため、変更しませんでした。一覧を確かめて、もう一度入力してください。", true);
+      prizeEditStale = true; return;
+    }
     if (!v) { inp.value = prizes[i].name; setMsg("景品名を空にはできません。消すときは ✕ を押してください。", true); return; }
     prizes[i].name = v; isDummy = false;
+    inp.value = v; inp.dataset.orig = v;   // 続けて直せるように、元の名前を更新する
     save(); renderSide(); setMsg(`${i + 1}位を「${v}」にしました`);
   });
   prizeEdit.addEventListener("keydown", e => { if (e.key === "Enter" && e.target.matches("input[data-i]")) { e.preventDefault(); e.target.blur(); } });
   prizeEdit.addEventListener("click", e => {
-    const b = e.target.closest("button[data-act]"); if (!b || b.disabled || isLocked()) return;
+    const b = e.target.closest("button[data-act]"); if (!b || b.disabled || isLocked() || prizeEditStale) return;
     const i = +b.dataset.i, act = b.dataset.act;
     if (act === "del") {
       armed(b, "消す？", () => { const [p] = prizes.splice(i, 1); prizesChanged(); setMsg(`「${p.name}」を消しました`); });
@@ -2172,7 +2285,7 @@ body.kiosk .kiosk { min-height: 100%; box-sizing: border-box; align-content: cen
   $("prizeAddForm").addEventListener("submit", e => {
     e.preventDefault();
     if (isLocked()) return;
-    const v = $("prizeAddName").value.trim().replace(/\s+/g, " ").slice(0, 60);
+    const v = normName($("prizeAddName").value);
     if (!v) { setMsg("追加する景品名を入力してください", true); $("prizeAddName").focus(); return; }
     if (prizes.length >= MAX_PEOPLE) { setMsg(`景品は${MAX_PEOPLE}件までです`, true); return; }
     const top = $("prizeAddPos").value === "top";
@@ -2184,9 +2297,10 @@ body.kiosk .kiosk { min-height: 100%; box-sizing: border-box; align-content: cen
   });
   $("prizeBulkBtn").addEventListener("click", () => {
     if (isLocked()) return;
-    const lines = $("prizeBulk").value.split(/\r?\n/).map(t => t.trim().replace(/\s+/g, " ").slice(0, 60)).filter(Boolean);
+    const lines = $("prizeBulk").value.split(/\r?\n/).map(normName).filter(Boolean);
     if (!lines.length) { setMsg("追加する景品を1行に1つずつ入力してください", true); return; }
     const room = MAX_PEOPLE - prizes.length, add = lines.slice(0, room);
+    if (!add.length) { setMsg(`景品は${MAX_PEOPLE}件までです`, true); return; }
     add.forEach(name => prizes.push({ rank: 0, name }));
     $("prizeBulk").value = "";
     prizesChanged();
@@ -2254,20 +2368,22 @@ body.kiosk .kiosk { min-height: 100%; box-sizing: border-box; align-content: cen
     if (!keep($("setEvent"))) $("setEvent").value = settings.eventName;
     document.querySelectorAll('input[name="setNumbering"]').forEach(r => { r.checked = r.value === settings.numbering; });
     if (!keep($("setStart"))) $("setStart").value = numRange()[0];
-    if (!keep($("setCap"))) $("setCap").value = numRange()[1] - numRange()[0] + 1;
+    if (!keep($("setCap"))) $("setCap").value = Math.max(1, parseInt(settings.capacity, 10) || 1);
     $("setOpen").checked = !!settings.open;
     $("setShow").checked = !!settings.showNames;
     $("setReset").value = String(settings.resetSec);
     const [a, b] = numRange();
-    const used = Object.keys(members).filter(k => +k >= a && +k <= b).length;
-    $("setRange").textContent = `受付では ${a}〜${b}番 を使います（残り ${b - a + 1 - used}人分）。`;
+    const used = [...takenNums()].filter(k => k >= a && k <= b).length;
+    const cap = Math.max(1, parseInt(settings.capacity, 10) || 1);
+    $("setRange").textContent = `受付では ${a}〜${b}番 を使います（残り ${b - a + 1 - used}人分）。` +
+      (b - a + 1 < cap ? `番号は${MAX_PEOPLE}番までなので、最大人数は${b - a + 1}人になります。` : "");
   }
   function settingsChanged() {
     settings.eventName = $("setEvent").value.trim().slice(0, 40);
     const r = document.querySelector('input[name="setNumbering"]:checked');
     settings.numbering = r && r.value === "random" ? "random" : "seq";
     settings.start = Math.min(MAX_PEOPLE, Math.max(1, parseInt($("setStart").value, 10) || 1));
-    settings.capacity = Math.min(MAX_PEOPLE - settings.start + 1, Math.max(1, parseInt($("setCap").value, 10) || 1));
+    settings.capacity = Math.min(MAX_PEOPLE, Math.max(1, parseInt($("setCap").value, 10) || 1));
     settings.open = $("setOpen").checked;
     settings.showNames = $("setShow").checked;
     settings.resetSec = [5, 10, 15, 30].includes(+$("setReset").value) ? +$("setReset").value : 10;
@@ -2279,9 +2395,12 @@ body.kiosk .kiosk { min-height: 100%; box-sizing: border-box; align-content: cen
   document.querySelectorAll('input[name="setNumbering"]').forEach(r => r.addEventListener("change", settingsChanged));
 
   // 次に渡す番号：来た順は「受付で使った最大の番号の次」（最後まで使い切ったら空いている小さい番号）、ランダムは空いている番号から
+  // 受付で使えない番号：名簿にいる番号と、抽選で使い終わった番号（当選した番号・当選者なしで外した番号）
+  // （外した番号の人を名簿から消したあと、その番号を新しい人に渡すと、その人は抽選に出なくなるため）
+  const takenNums = () => new Set([...Object.keys(members), ...Object.values(wins), ...absent].map(Number));
   function nextNumber() {
     const [a, b] = numRange();
-    const used = new Set(Object.keys(members).map(Number));
+    const used = takenNums();
     const free = [];
     for (let n = a; n <= b; n++) if (!used.has(n)) free.push(n);
     if (!free.length) return null;
@@ -2307,13 +2426,13 @@ body.kiosk .kiosk { min-height: 100%; box-sizing: border-box; align-content: cen
     $("rosterClear").hidden = !nums.length;
     const body = $("memBody");
     if (body.contains(document.activeElement) && /INPUT|SELECT/.test(document.activeElement.tagName)) return;   // 入力中は作り直さない
-    const q = $("memSearch").value.trim();
+    const q = sameName($("memSearch").value);
     const winPrize = {}; for (const [i, n] of Object.entries(wins)) winPrize[n] = prizes[i];
     const gone = new Set(absent);
     body.innerHTML = "";
     for (const n of nums) {
       const m = members[n];
-      if (q && !(String(n) === q || (m.name && m.name.includes(q)))) continue;
+      if (q && !(String(n) === q || (m.name && sameName(m.name).includes(q)))) continue;
       const wp = winPrize[n];
       const tr = document.createElement("tr");
       tr.innerHTML = `<td class="num">${n}</td>` +
@@ -2399,8 +2518,17 @@ body.kiosk .kiosk { min-height: 100%; box-sizing: border-box; align-content: cen
     inp.placeholder = k === "name" ? "例：山田 太郎" : k === "nick" ? "例：たろう" : "名前は入力しません（番号だけで参加）";
     kErr("");
   }
+  // 入力の途中や「別の方ですか？」の画面のまま、60秒なにも操作されなければ最初に戻す
+  const K_IDLE_MS = 60000;
+  let kIdleT = null;
+  function kIdle() {
+    clearTimeout(kIdleT);
+    kIdleT = setTimeout(() => {
+      if (!$("kDup").hidden || (!$("kForm").hidden && $("kName").value)) kReset(view === "reception");
+    }, K_IDLE_MS);
+  }
   function kReset(focus = true) {
-    clearInterval(kTimer); kTimer = null; kPending = null;
+    clearInterval(kTimer); kTimer = null; kPending = null; clearTimeout(kIdleT);
     $("kName").value = "";
     const def = document.querySelector('input[name="kKind"][value="name"]'); if (def) def.checked = true;
     kKindChanged();
@@ -2415,11 +2543,10 @@ body.kiosk .kiosk { min-height: 100%; box-sizing: border-box; align-content: cen
     if (kind !== "none" && !name) { kErr(kind === "name" ? "お名前を入力してください（入力したくない場合は「入力しない」を選べます）" : "ニックネームを入力してください"); $("kName").focus(); return; }
     // 同じ名前がすでにいるときは確認する（ほかの人の番号は表示しない）
     // 比べるときだけ、空白をなくし、全角・半角と大文字・小文字をそろえる（保存する名前は入力どおり）
-    const same = v => String(v).normalize("NFKC").replace(/\s+/g, "").toLowerCase();
-    if (!force && kind !== "none" && Object.values(members).some(m => m.kind !== "none" && same(m.name) === same(name))) {
+    if (!force && kind !== "none" && Object.values(members).some(m => m.kind !== "none" && sameName(m.name) === sameName(name))) {
       kPending = { kind, name };
       $("kDupText").textContent = "同じお名前の方がすでに受付しています。別の方ですか？";
-      kShow("kDup"); $("kDupYes").focus(); return;
+      kShow("kDup"); $("kDupYes").focus(); kIdle(); return;
     }
     const num = nextNumber();
     if (num == null) { kErr("番号がいっぱいです。お手数ですが、スタッフにお声がけください。"); return; }
@@ -2438,7 +2565,7 @@ body.kiosk .kiosk { min-height: 100%; box-sizing: border-box; align-content: cen
     $("kNext").focus({ preventScroll: true });
   }
   $("kForm").addEventListener("submit", e => { e.preventDefault(); kSubmit(false); });
-  $("kName").addEventListener("input", () => kErr(""));
+  $("kName").addEventListener("input", () => { kErr(""); kIdle(); });
   $("kDupYes").addEventListener("click", () => { if (kPending) kSubmit(true); });
   $("kDupNo").addEventListener("click", () => { kPending = null; kShow("kForm"); $("kName").focus(); $("kName").select(); });
   // 番号を出した直後の「次の方へ」は受け付けない（Enterの2回押し・押しっぱなしで、本人が番号を見る前に消えないように）
@@ -2446,8 +2573,8 @@ body.kiosk .kiosk { min-height: 100%; box-sizing: border-box; align-content: cen
 
   function renderReceptionAdmin() {
     $("kCount").textContent = Object.keys(members).length;
-    const nx = settings.numbering === "seq" ? nextNumber() : null;
-    $("kNextNum").textContent = settings.numbering === "random" ? "ランダム" : nx == null ? "満員" : nx;
+    const nx = nextNumber();
+    $("kNextNum").textContent = nx == null ? "満員" : settings.numbering === "random" ? "ランダム" : nx;
     const [a, b] = numRange();
     $("kMode").textContent = `番号の振り方：${settings.numbering === "random" ? "ランダム" : "来た順"}（${a}〜${b}番）${settings.open ? "" : "・受付終了中"}${numberDrawing() ? "・参加人数で抽選中のため受付停止中" : ""}`;
     $("kEvent").textContent = settings.eventName;
@@ -2533,7 +2660,7 @@ body.kiosk .kiosk { min-height: 100%; box-sizing: border-box; align-content: cen
   $("wipeAll").addEventListener("click", e => {
     if (spinning || beatTimer || othersSpinning()) return;
     armed(e.currentTarget, "本当にすべて消す？（もう一度押す）", () => {
-      try { [STORE, STORE + "-members", STORE + "-settings", STORE + "-sound"].forEach(k => localStorage.removeItem(k)); } catch (err) {}
+      try { [STORE, STORE + "-members", STORE + "-settings", STORE + "-sound", BEAT_KEY].forEach(k => localStorage.removeItem(k)); } catch (err) {}
       location.hash = "draw";
       location.reload();
     });
@@ -2549,7 +2676,7 @@ body.kiosk .kiosk { min-height: 100%; box-sizing: border-box; align-content: cen
     syncWaiting = false;
     loadMembers(); deriveRoster(); loadSettings(); loadState();
     const sp = storedSpin; storedSpin = null;
-    if (hasRoster()) N = rosterPeople();   // 名簿の人数に合わせる（読み直しただけなので保存はしない）
+    if (hasRoster() && !busy()) N = rosterPeople();   // 名簿の人数に合わせる（読み直しただけなので保存はしない。抽選の途中は変えない）
     try { soundOn = localStorage.getItem(STORE + "-sound") !== "off"; } catch (e) {}
     // ほかのタブで回している途中の当選は、そのタブが決める（このタブで回している当選なら何もしない）
     if (sp && spinSaved && sp.i === spinSaved.i && sp.n === spinSaved.n) otherSpin = null;
@@ -2568,7 +2695,7 @@ body.kiosk .kiosk { min-height: 100%; box-sizing: border-box; align-content: cen
     clearTimeout(otherTimer);
     if (!validSpin(sp)) { otherSpin = null; return; }
     const kiosk = document.body.classList.contains("kiosk");
-    if ((!own && spinFresh(sp)) || kiosk || spinning || beatTimer || pending !== null || !reveal.hidden) {
+    if ((!own && spinFresh(sp)) || (kiosk && spinFresh(sp)) || spinning || beatTimer || pending !== null || !reveal.hidden) {
       otherSpin = sp;
       if (spinFresh(sp)) otherTimer = setTimeout(otherSpinCheck, SPIN_STALE_MS - (Date.now() - sp.at) + 200);
       return;
@@ -2576,6 +2703,8 @@ body.kiosk .kiosk { min-height: 100%; box-sizing: border-box; align-content: cen
     otherSpin = null;
     wins[sp.i] = sp.n; drawOrder.push(sp.i);
     save(); rebuildWheel(); renderSide(); renderPlus();
+    // 受付の画面（受付モードを含む）では、来場者の操作を邪魔しないよう画面は切り替えず、当選の記録だけする
+    if (!own && (view === "reception" || kiosk)) return;
     if (view !== "draw") location.replace("#draw");
     showReveal(sp.n);
     revealNote = "回転中に再読み込みされたため、回し始めたときに決まっていた当選番号を表示しています"; revealTexts();
@@ -2590,6 +2719,10 @@ body.kiosk .kiosk { min-height: 100%; box-sizing: border-box; align-content: cen
   addEventListener("storage", e => {
     if (e.storageArea && e.storageArea !== localStorage) return;
     if (e.key !== null && !String(e.key).startsWith(STORE)) return;
+    if (e.key === BEAT_KEY) {   // 回しているタブの「回している印」：時刻だけ更新する（表示は作り直さない）
+      try { const bt = JSON.parse(e.newValue || "null"); if (bt && otherSpin && bt.i === otherSpin.i && bt.n === otherSpin.n) { otherSpin.at = Math.max(otherSpin.at, Number(bt.at) || 0); clearTimeout(otherTimer); otherTimer = setTimeout(otherSpinCheck, SPIN_STALE_MS - (Date.now() - otherSpin.at) + 200); } } catch (err) {}
+      return;
+    }
     if (spinning || beatTimer) { syncWaiting = true; return; }   // 回っている間は、止まってから読み直す
     applySync();
   });

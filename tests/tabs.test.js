@@ -172,11 +172,16 @@ test("ほかのタブで参加者が増えたら当選画面の「次の○位�
   // もう一度回し、ほかのタブで回し直す → 当選画面を閉じる
   await t.page.click("#spinBtn"); await t.page.locator("#reveal").waitFor({ state: "visible", timeout: 20000 });
   await d2.waitForTimeout(200);
-  await d2.click("#prizeList .redo-target"); await d2.click("#doRedo");
+  await d2.click("#prizeList .redo-target");
+  // 参加4人・抽選する景品4件なので、外すと番号が足りなくなる：4位が当選者なしになることを先に知らせ、回し直さずに3位へ進む
+  assert.match(await d2.textContent("#redoText"), /4位は当選者なしになります/);
+  await d2.click("#doRedo");
   await t.page.waitForTimeout(200);
   assert.equal(await t.page.locator("#reveal").isHidden(), true);
-  await d2.locator("#reveal").waitFor({ state: "visible", timeout: 20000 });
-  await t.page.waitForTimeout(200);
+  await d2.waitForTimeout(600);
+  assert.equal(await d2.locator("#reveal").isHidden(), true);
+  assert.match(await d2.textContent("#spinBtn"), /3位を抽選/);
+  assert.match(await t.page.textContent("#spinBtn"), /3位を抽選/);
   assert.equal((await h.stored(t.page)).absent.length, 1);
   assert.deepEqual(t.errors, []);
   await t.close();

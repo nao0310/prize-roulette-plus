@@ -43,7 +43,8 @@ test("設定画面で最初の番号・最大人数を変えると範囲が変�
   await t.page.fill("#setCap", "100"); await t.page.press("#setCap", "Tab");
   assert.match(await t.page.textContent("#setRange"), /490〜500番/);
   const st = await h.stored(t.page, S + "-settings");
-  assert.deepEqual([st.start, st.capacity], [490, 11]);
+  // 最大人数は入力どおりに残す（最初の番号を戻したときに減ったままにならないように）。番号の範囲は500番までで切る
+  assert.deepEqual([st.start, st.capacity], [490, 100]);
   await t.close();
 });
 
