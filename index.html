@@ -984,6 +984,8 @@ body.kiosk .kiosk { min-height: 100%; box-sizing: border-box; align-content: cen
   // 回しているタブは、回っている間2秒ごとにこの印の時刻を更新する（タブが裏に回ってアニメーションが止まっていても、
   // 「閉じられた」とみなされないように。景品などの保存データとは別のキーにして、ほかのタブの表示を作り直させない）
   const BEAT_KEY = STORE + "-beat";
+  // 回していたタブが閉じられたとき、受付の画面はさらにこの時間待ってから当選を記録する（抽選の画面を優先する）
+  const RECEPTION_EXTRA_MS = 15000;
   const spinFresh = sp => { const age = Date.now() - (sp.at || 0); return age >= -5000 && age < SPIN_STALE_MS; };
   // ほかのタブでルーレットが回っている途中か（その間は、このタブでも「抽選の途中」と同じく変更できないようにする）
   const othersSpinning = () => !!otherSpin && spinFresh(otherSpin);
@@ -2754,9 +2756,13 @@ body.kiosk .kiosk { min-height: 100%; box-sizing: border-box; align-content: cen
     clearTimeout(otherTimer);
     if (!validSpin(sp)) { otherSpin = null; return; }
     const kiosk = document.body.classList.contains("kiosk");
-    if ((!own && spinFresh(sp)) || (kiosk && spinFresh(sp)) || spinning || beatTimer || pending !== null || !reveal.hidden) {
+    // 受付の画面は、抽選の画面より遅れて記録する（抽選のタブも開いていれば、そちらが先に当選画面を出せるように）
+    const quiet = !own && (view === "reception" || kiosk);
+    const age = Date.now() - (sp.at || 0), wait = quiet ? SPIN_STALE_MS + RECEPTION_EXTRA_MS : SPIN_STALE_MS;
+    const waiting = !own && age >= -5000 && age < wait;
+    if (waiting || (kiosk && spinFresh(sp)) || spinning || beatTimer || pending !== null || !reveal.hidden) {
       otherSpin = sp;
-      if (spinFresh(sp)) otherTimer = setTimeout(otherSpinCheck, SPIN_STALE_MS - (Date.now() - sp.at) + 200);
+      if (age >= -5000 && age < wait) otherTimer = setTimeout(otherSpinCheck, wait - age + 200);
       return;
     }
     otherSpin = null;
@@ -2772,7 +2778,7 @@ body.kiosk .kiosk { min-height: 100%; box-sizing: border-box; align-content: cen
   function otherSpinCheck() {
     const sp = otherSpin;
     if (!sp || spinFresh(sp)) return;
-    takeSpin(sp, false);
+    takeSpin(sp, false);   // 受付の画面なら、takeSpin がさらに待つ
     renderSide(); renderPlus();
   }
   addEventListener("storage", e => {

@@ -266,3 +266,15 @@ test("当選画面：長い名前と景品名でも、高さの低い画面で�
     await t.close();
   }
 });
+
+test("回していたタブが閉じられ、受付のタブだけが残ったときは、抽選の画面より遅れて当選を記録し、画面は切り替えない", async () => {
+  const t = await h.open({ clock: true, hash: "reception", storage: { [S]: { prizes: h.makePrizes(3), people: 10, wins: {}, pendingSpin: { i: 2, n: 4, at: Date.now() - 31000 } } } });
+  const { page } = t;
+  await page.clock.runFor(2000);
+  assert.deepEqual((await h.stored(page)).wins, {});   // 30秒をすぎても、受付の画面はまだ記録しない（抽選の画面を優先）
+  await page.clock.runFor(15000);
+  assert.deepEqual((await h.stored(page)).wins, { 2: 4 });
+  assert.equal(await page.evaluate(() => location.hash), "#reception");
+  assert.equal(await page.locator("#reveal").isHidden(), true);
+  assert.deepEqual(t.errors, []);
+});
