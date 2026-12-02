@@ -188,8 +188,11 @@ test("最後の当選画面でスペースキーを押すとリザルトが出�
   // 当選画面を Esc で閉じ、250ミリ秒以内にリセットしたとき
   await page.click("#resetBtn"); await page.click("#doReset");
   await h.spinOnce(page);
-  await page.keyboard.press("Escape");
-  await page.click("#resetBtn"); await page.click("#doReset");
+  // Esc から リセット までを、時間を進めずに続けて行う（遅い環境でも 250ミリ秒以内になるように）
+  await page.evaluate(() => {
+    document.dispatchEvent(new KeyboardEvent("keydown", { code: "Escape", key: "Escape", bubbles: true }));
+    document.getElementById("resetBtn").click(); document.getElementById("doReset").click();
+  });
   await page.clock.runFor(500);
   assert.equal(await page.locator("#result").isHidden(), true);
 });
@@ -208,5 +211,70 @@ test("抽選しているタブを裏に回しても、そのタブが回転を�
   assert.equal(await B.evaluate(() => location.hash), "#reception");
   assert.equal(await B.locator("#reveal").isHidden(), true);
   assert.equal(await A.evaluate(() => localStorage.getItem("prize-plus-v1-beat")), null);
+  assert.deepEqual(t.errors, []);
+});
+
+test("景品ファイル：全角・漢数字の順位、空欄の順位（結合したセル）、「特賞」、「合計」の行、名簿のファイルを正しく扱う", async () => {
+  const t = await h.open({ hash: "prizes" });
+  const { page } = t;
+  const cases = [
+    ["fw.csv", "順位,景品名\n３位,C賞\n２位,B賞\n１位,A賞\n", ["A賞", "B賞", "C賞"]],
+    ["kanji.csv", "三等,C\n二等,B\n一等,A\n", ["A", "B", "C"]],
+    ["special.csv", "順位,景品名\n特賞,旅行\n1等,A\n,A2\n2等,B\n合計,3点\n", ["旅行", "A", "A2", "B"]],
+  ];
+  for (const [f, text, want] of cases) {
+    await page.setInputFiles("#fileInput", csv(f, text));
+    await page.waitForFunction(n => document.getElementById("loadMsg").textContent.includes(n), f);
+    assert.deepEqual(await prizeNames(page), want, f);
+  }
+  await page.setInputFiles("#fileInput", csv("roster-as-prize.csv", "番号,名前\n1,A\n2,B\n"));
+  await page.waitForFunction(() => /名簿のファイルのようです/.test(document.getElementById("loadMsg").textContent));
+  assert.deepEqual(await prizeNames(page), ["旅行", "A", "A2", "B"]);
+  assert.deepEqual(t.errors, []);
+});
+
+test("名簿のCSV：全角の番号も読み、読めなかった行は数を知らせる", async () => {
+  const t = await h.open({ hash: "members" });
+  const { page } = t;
+  await page.setInputFiles("#rosterInput", csv("fw-roster.csv", "番号,名前\n１,山田\n2,佐藤\n３,鈴木\n600,範囲外\nあ,読めない\n"));
+  await page.waitForFunction(() => /読み込みました/.test(document.getElementById("rosterMsg").textContent));
+  assert.deepEqual(Object.keys((await h.stored(page, S + "-members")).members), ["1", "2", "3"]);
+  assert.match(await page.textContent("#rosterMsg"), /2行あり、読み込んでいません/);
+});
+
+test("回転中の再読み込みで出した当選画面から「次を回す」と、当選画面を閉じてから回す", async () => {
+  const t = await h.open({ clock: true, storage: { [S]: { prizes: h.makePrizes(3), people: 10, wins: {}, pendingSpin: { i: 2, n: 4 } } } });
+  const { page } = t;
+  assert.equal(await page.locator("#reveal").isVisible(), true);
+  await page.click("#nextBtn");
+  await page.clock.runFor(200);
+  assert.equal(await page.locator("#reveal").isHidden(), true);   // 回っている間は当選画面を出さない
+  assert.equal(await page.textContent("#spinBtn"), "・・・");
+});
+
+test("当選画面：長い名前と景品名でも、高さの低い画面でボタンまで収まり、「さん」が割れない", async () => {
+  const LONG = "とても長い景品の名前（東京ディズニーリゾート・パートナーホテル宿泊券 ペア・朝食付き）";
+  const members = {}; for (let n = 1; n <= 30; n++) members[n] = "とても長いお名前の方のフルネーム" + n;
+  for (const viewport of [{ width: 1366, height: 657 }, { width: 1280, height: 609 }]) {
+    const t = await h.open({ viewport, clock: true, reducedMotion: true, storage: {
+      [S]: { prizes: [{ rank: 1, name: LONG }, { rank: 2, name: "景品2" }], order2: "top" }, [S + "-members"]: h.makeMembers(members) } });
+    await h.spinOnce(t.page);
+    const r = await t.page.evaluate(() => ({ H: innerHeight, redo: document.getElementById("redoBtn").getBoundingClientRect().bottom,
+      top: document.getElementById("revealRank").getBoundingClientRect().top, san: document.querySelector("#revealWho small").getClientRects().length }));
+    assert.ok(r.redo <= r.H && r.top >= 0, `${viewport.width}x${viewport.height}: ${JSON.stringify(r)}`);
+    assert.equal(r.san, 1);
+    await t.close();
+  }
+});
+
+test("回していたタブが閉じられ、受付のタブだけが残ったときは、抽選の画面より遅れて当選を記録し、画面は切り替えない", async () => {
+  const t = await h.open({ clock: true, hash: "reception", storage: { [S]: { prizes: h.makePrizes(3), people: 10, wins: {}, pendingSpin: { i: 2, n: 4, at: Date.now() - 31000 } } } });
+  const { page } = t;
+  await page.clock.runFor(2000);
+  assert.deepEqual((await h.stored(page)).wins, {});   // 30秒をすぎても、受付の画面はまだ記録しない（抽選の画面を優先）
+  await page.clock.runFor(15000);
+  assert.deepEqual((await h.stored(page)).wins, { 2: 4 });
+  assert.equal(await page.evaluate(() => location.hash), "#reception");
+  assert.equal(await page.locator("#reveal").isHidden(), true);
   assert.deepEqual(t.errors, []);
 });
