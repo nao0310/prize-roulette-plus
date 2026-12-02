@@ -156,7 +156,7 @@ header { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-i
   font-size: clamp(26px, 5vw, 48px); font-weight: 800; line-height: 1.2; color: var(--gold); max-width: min(90vw, 760px); overflow-wrap: anywhere;
   text-shadow: 0 0 18px rgba(255, 201, 74, .5); animation: tagIn .5s .45s cubic-bezier(.2, 1.4, .4, 1) both;
 }
-.reveal-who small { font-size: .55em; margin-left: 4px; }
+.reveal-who small { font-size: .55em; margin-left: 4px; white-space: nowrap; }
 .absent-msg { margin: -4px 0 8px; font-size: 13px; font-weight: 800; color: #ffb4c0; }
 button.ball-sm { border: none; padding: 0; cursor: pointer; }
 button.ball-sm:hover { box-shadow: inset 0 -4px 0 rgba(0,0,0,.18), 0 0 0 2px var(--ink); }
@@ -398,6 +398,7 @@ body.tension .wheel-box { transform: scale(1.035); }
   .people-row, .list-head { font-size: 12px; }
   .prize-list { grid-template-columns: minmax(0, 1fr); }
   #loadMsg, #absentMsg, #joinMsg { display: none !important; }
+  #loadMsg.error, #joinMsg.error { display: block !important; }   /* 読み込みのエラーなどは出す（何も起きないように見えないように） */
   .reveal-inner {
     grid-template-columns: auto minmax(0, 1fr); grid-template-areas: "ball rank" "ball text";
     column-gap: 24px; row-gap: 6px; align-items: center; max-width: 94vw;
@@ -1439,7 +1440,7 @@ body.kiosk .kiosk { min-height: 100%; box-sizing: border-box; align-content: cen
   */
   function spin() {
     if (spinning || beatTimer || othersSpinning() || !confirmEl.hidden || !resultEl.hidden || !redoEl.hidden) return;
-    if (pending !== null) closeReveal();
+    if (pending !== null || !reveal.hidden) closeReveal();
     if (wheelDirty) { wheelDirty = false; rebuildWheel(); }
     const np = nextPrize();
     if (!np || !wheelNums.length) return;
@@ -1554,6 +1555,20 @@ body.kiosk .kiosk { min-height: 100%; box-sizing: border-box; align-content: cen
   const reveal = document.getElementById("reveal");
   const flash = document.getElementById("flash");
   function replay(el) { el.style.animation = "none"; void el.offsetWidth; el.style.animation = ""; }
+  // 当選画面を画面の高さに収める：長い名前や景品名で下のボタンが画面の外に出るときは、ボールを小さくし、
+  // それでも収まらなければ名前と景品名の文字を小さくする（画面の大きさは端末ごとに違うので、実際の高さを測って合わせる）
+  function fitReveal() {
+    if (reveal.hidden) return;
+    const inner = reveal.querySelector(".reveal-inner"), ball = document.getElementById("bigBall");
+    const texts = [document.getElementById("revealWho"), document.getElementById("revealPrize")];
+    ball.style.width = ""; texts.forEach(el => { el.style.fontSize = ""; });
+    const cs = getComputedStyle(reveal);
+    const room = reveal.clientHeight - parseFloat(cs.paddingTop) - parseFloat(cs.paddingBottom) - 12;
+    let w = ball.offsetWidth;   // 拡大の演出（transform）の影響を受けない大きさで測る
+    for (let k = 0; k < 30 && inner.offsetHeight > room && w > 120; k++) { w = Math.max(120, Math.floor(w * 0.92)); ball.style.width = w + "px"; }
+    const base = texts.map(el => parseFloat(getComputedStyle(el).fontSize));
+    for (let f = 0.9; inner.offsetHeight > room && f >= 0.55; f -= 0.05) texts.forEach((el, i) => { el.style.fontSize = Math.round(base[i] * f) + "px"; });
+  }
   function showReveal(num, idx = drawOrder[drawOrder.length - 1]) {
     revealIdx = idx;
     const prize = prizes[revealIdx];
@@ -1593,6 +1608,7 @@ body.kiosk .kiosk { min-height: 100%; box-sizing: border-box; align-content: cen
     }
     fanfare(prize.rank <= 3);
     updateSpinBtn();
+    fitReveal();
     nb.focus({ preventScroll: true });
   }
   // 当選画面の「○ / ○ 本目」と「次の○位を回す」（ほかのタブで状態が変わったときも、これで最新にする）
@@ -1601,6 +1617,7 @@ body.kiosk .kiosk { min-height: 100%; box-sizing: border-box; align-content: cen
     const np = nextPrize();
     document.getElementById("revealCount").textContent = revealNote || (!np ? (skippedCount() ? "抽選できる番号がなくなったので、抽選を終わります" : "すべての景品の抽選が終わりました！") : `${drawnCount()} / ${total()} 本目`);
     document.getElementById("nextBtn").textContent = np ? `次の ${np.rank}位 を回す` : "結果発表へ";
+    fitReveal();   // 文言が変わって高さが変わったときも、画面に収める
   }
   function closeReveal() {
     reveal.hidden = true;
@@ -1803,14 +1820,37 @@ body.kiosk .kiosk { min-height: 100%; box-sizing: border-box; align-content: cen
 
   // 景品名をそろえる（前後の空白を取り、改行や続いた空白は1つの空白に、60文字まで）。保存・読み込み・編集のどこでも同じにする
   const normName = v => String(v ?? "").trim().replace(/\s+/g, " ").slice(0, 60);
+  // 全角の数字・英字・記号を半角にそろえる（「１位」「３」「ｎｏ.」なども読めるように）
+  const nfkc = v => String(v ?? "").normalize("NFKC").trim();
+  // 漢数字（一〜九十九）を数字にする（「一等」「第三位」など）。数字でなければ NaN
+  const KANJI = { "〇": 0, "一": 1, "二": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9 };
+  function kanjiNum(t) {
+    const m = String(t).match(/^第?([一二三四五六七八九十]{1,3})(位|等|賞|番)?$/);
+    if (!m) return NaN;
+    const k = m[1];
+    if (!k.includes("十")) return k.length === 1 ? KANJI[k] : NaN;
+    const [a, b] = k.split("十");
+    const n = (a ? KANJI[a] : 1) * 10 + (b ? KANJI[b] : 0);
+    return Number.isInteger(n) ? n : NaN;
+  }
+  // 順位の欄の数字：「3」「3位」「第3位」「３等」「三等」など。読めなければ NaN
+  const rankNum = v => { const t = nfkc(v); const m = t.match(/\d+/); return m ? parseInt(m[0], 10) : kanjiNum(t); };
+  // 順位らしいセル（見出しの行ではない印）
+  const rankLike = v => { const t = nfkc(v); return /^\D{0,3}\d+\D{0,3}$/.test(t) || !isNaN(kanjiNum(t)); };
+  const RANK_HEAD = /^(順位|順番|位|等|ランク|rank|no\.?|#)$/i;
+  const NAME_HEAD = /^(景品|景品名|賞品|賞品名|商品|商品名|品名|品物|景品の名前|景品内容|内容|prize|prizes|prize name|item|name)$/i;
+  // 名簿のファイル（「番号」と「名前」の見出しがあり、景品名の見出しがない）か
+  function looksLikeRoster(rows) {
+    return rows.slice(0, 10).some(r => {
+      const row = (r || []).map(nfkc);
+      return row.some(v => /^(番号|参加番号|受付番号|整理番号|抽選番号)$/.test(v)) &&
+        row.some(v => /^(名前|氏名|お名前|ニックネーム|表示名)$/.test(v)) && !row.some(v => NAME_HEAD.test(v));
+    });
+  }
   // 1行目などに「順位」「景品名」の見出しがあればその列を、なければA列=順位・B列=景品名として読む
   // （1列だけのファイルは、その列を景品名として上から順に読む）
   function parseRows(rows) {
-    const RANK_HEAD = /^(順位|順番|位|等|ランク|rank|no\.?|#)$/i;
-    const NAME_HEAD = /^(景品|景品名|賞品|賞品名|商品|商品名|品名|品物|景品の名前|景品内容|内容|prize|prizes|prize name|item|name)$/i;
-    // 「1」「1位」「第1位」「1等」のような順位らしいセル（見出しの行ではない）
-    const rankLike = v => /^\D{0,3}\d+\D{0,3}$/.test(v);
-    const head = rows.slice(0, 10).map(r => (r || []).map(v => String(v ?? "").trim()));
+    const head = rows.slice(0, 10).map(r => (r || []).map(nfkc));
     const find = row => ({ rc: row.findIndex(v => RANK_HEAD.test(v)), nc: row.findIndex(v => NAME_HEAD.test(v)) });
     let start = 0, rankCol = 0, nameCol = 1, found = -1;
     // 「順位」と「景品名」の両方がある行 → 「景品名」だけの行 →「順位」だけの行 の順に探す（表題の行「景品一覧」などは見出しにしない）
@@ -1828,20 +1868,34 @@ body.kiosk .kiosk { min-height: 100%; box-sizing: border-box; align-content: cen
     }
     if (found >= 0) start = found + 1;
     else if (rows.every(r => (r || []).filter(v => String(v ?? "").trim()).length <= 1)) {
-      // 見出しがなく、どの行も1列だけ：景品名だけが並んだファイル（順位は上から順）
+      // 見出しがなく、どの行も1列だけ：景品名だけが並んだファイル（順位は上から順。1行目の「景品一覧」などの表題は飛ばす）
       rankCol = -1; nameCol = -1;
+      if (rows.length > 1 && /(一覧|リスト|list)$/i.test(nfkc((rows[0] || []).find(v => String(v ?? "").trim())))) start = 1;
     }
+    const SUM = /^(合計|小計|総計|計|total)$/i;   // 合計の行は景品ではない
     const list = [];
+    let prev = NaN, special = false;
     for (let r = start; r < rows.length; r++) {
       const row = rows[r] || [];
       const name = normName(nameCol >= 0 ? row[nameCol] : row.find(v => String(v ?? "").trim()));
       if (!name) continue;
-      const m = rankCol >= 0 ? String(row[rankCol] ?? "").match(/\d+/) : null;
-      list.push({ rank: m ? parseInt(m[0], 10) : NaN, name });
+      if (rankCol < 0) { list.push({ rank: NaN, name, k: r }); continue; }
+      const raw = nfkc(row[rankCol]);
+      if (SUM.test(raw)) continue;
+      let rank = rankNum(raw);
+      if (!raw) rank = prev;                              // 空（縦に結合したセルなど）は、上の行と同じ順位
+      else if (isNaN(rank)) special = true;               // 「特賞」など数字でない順位
+      if (!isNaN(rank)) prev = rank;
+      // 見出しがなく、A列が順位らしくない表題の行（「,景品一覧」など）は景品にしない
+      if (found < 0 && !raw && isNaN(prev) && list.length === 0 && r === 0) continue;
+      list.push({ rank, name, k: r, sp: !!raw && isNaN(rankNum(raw)) });
     }
-    list.forEach((p, i) => { if (isNaN(p.rank)) p.rank = i + 1; });
-    list.sort((a, b) => a.rank - b.rank);
-    return list.slice(0, MAX_PEOPLE);
+    // 並べ方：「特賞」など数字でない順位は、数字の順位より上（ファイルの順）。数字は小さい順（同じ順位はファイルの順）
+    const key = p => p.sp ? -Infinity : isNaN(p.rank) ? Infinity : p.rank;
+    if (rankCol >= 0) list.sort((a, b) => (key(a) - key(b)) || (a.k - b.k));
+    // 順位が読めないものがあるとき（数字でない順位や、順位の列がないとき）は、上から順に 1位、2位… とする
+    if (rankCol < 0 || special || list.some(p => isNaN(p.rank))) list.forEach((p, i) => { p.rank = i + 1; });
+    return list.slice(0, MAX_PEOPLE).map(p => ({ rank: p.rank, name: p.name }));
   }
 
   // Excel / CSV を行の配列にする（ファイルはこの端末の中で読むだけで、どこにも送らない）
@@ -1865,7 +1919,7 @@ body.kiosk .kiosk { min-height: 100%; box-sizing: border-box; align-content: cen
   function parseRoster(rows) {
     let start = 0, numCol = 0, nameCol = 1, kindCol = -1, timeCol = -1;
     for (let r = 0; r < Math.min(rows.length, 10); r++) {
-      const row = (rows[r] || []).map(v => String(v ?? "").trim());
+      const row = (rows[r] || []).map(nfkc);
       if (row.some(v => /^\d+$/.test(v))) continue;
       const nc = row.findIndex(v => /^(番号|参加番号|受付番号|整理番号|抽選番号|no\.?|id|#)$/i.test(v));
       const mc = row.findIndex(v => v.length <= 10 && /^(名前|氏名|お名前|表示名|ニックネーム|name)/i.test(v));
@@ -1879,13 +1933,14 @@ body.kiosk .kiosk { min-height: 100%; box-sizing: border-box; align-content: cen
         break;
       }
     }
-    const names = {}; let count = 0, dup = 0;
+    // 番号を読めない行・番号が範囲外の行は読まず、その数を知らせる（黙って抽選から外さないように）
+    const names = {}; let count = 0, dup = 0, skipped = 0;
     for (let r = start; r < rows.length; r++) {
       const row = rows[r] || [];
-      const raw = String(row[numCol] ?? "").trim();
-      if (!/^\D{0,3}\d+\D{0,3}$/.test(raw)) continue;   // 番号の列が数字でない行（見出しの残りなど）は読まない
-      const n = parseInt(raw.match(/\d+/)[0], 10);
-      if (n < 1 || n > MAX_PEOPLE) continue;
+      if (!row.some(v => String(v ?? "").trim())) continue;
+      const raw = nfkc(row[numCol]);   // 全角の番号（「１２」）も読む
+      const n = /^\D{0,3}\d+\D{0,3}$/.test(raw) ? parseInt(raw.match(/\d+/)[0], 10) : NaN;
+      if (!(n >= 1 && n <= MAX_PEOPLE)) { skipped++; continue; }
       const name = String(row[nameCol] ?? "").trim().slice(0, 40);
       const kraw = kindCol >= 0 ? String(row[kindCol] ?? "") : "";
       const kind = !name ? "none" : /ニック|nick/i.test(kraw) ? "nick" : "name";
@@ -1895,7 +1950,7 @@ body.kiosk .kiosk { min-height: 100%; box-sizing: border-box; align-content: cen
       const at = tm ? new Date(+tm[1], +tm[2] - 1, +tm[3], +(tm[4] || 0), +(tm[5] || 0)).getTime() || 0 : 0;
       names[n] = { name: kind === "none" ? "" : name, kind, at };
     }
-    return { names, count, dup };
+    return { names, count, dup, skipped };
   }
 
   async function loadFile(file) {
@@ -1905,8 +1960,10 @@ body.kiosk .kiosk { min-height: 100%; box-sizing: border-box; align-content: cen
     if (isLocked()) { lockedMsg(); return; }
     try {
       // 名簿と同じく、セルを文字のまま読む（「3/4」が日付の数値に、「0012」が 12 に変わらないように）
-      const list = parseRows(await readRows(file));
+      const rows = await readRows(file);
       if (isLocked()) { lockedMsg(); return; }
+      if (looksLikeRoster(rows)) { setMsg(`「${file.name}」は名簿のファイルのようです。名簿は「名簿」の画面の「CSVを読み込む」から読み込んでください。`, true); return; }
+      const list = parseRows(rows);
       if (!list.length) { setMsg("景品が見つかりませんでした。A列に順位、B列に景品名を入れたファイルを選んでください。", true); return; }
       prizes = list.map((p, i) => ({ rank: i + 1, name: p.name })); isDummy = false; wins = {}; drawOrder = []; absent = [];
       save(); rebuildWheel(); renderSide(); renderPlus();
@@ -1956,14 +2013,16 @@ body.kiosk .kiosk { min-height: 100%; box-sizing: border-box; align-content: cen
     if (spinning || beatTimer || othersSpinning()) { renderRoster("ルーレットが回っている間は名簿を読み込めません。止まってから読み込んでください。", true); return; }
     if (typeof XLSX === "undefined") { renderRoster("名簿を読む部品を読み込めませんでした。ページを再読み込みしてください。", true); return; }
     try {
-      const { names, count, dup } = parseRoster(await readRows(file));
+      const { names, count, dup, skipped } = parseRoster(await readRows(file));
       if (!count) { renderRoster("名簿が見つかりませんでした。A列に番号、B列に名前を入れたCSVを選んでください。", true); return; }
       if (busy()) { renderRoster("抽選の途中は名簿を読み込めません（今の名簿が置き換わるため）。追加の人は「受付」や下の「手で追加」から登録してください。", true); return; }
       const before = Object.keys(members).length;
       members = names; rosterFile = file.name;
       membersChanged(); if (!resultEl.hidden) showResult();
       renderRoster(`名簿：「${file.name}」から${count}人を読み込みました` + (before ? `（それまでの名簿${before}人と置き換えました）` : "") +
-        (dup ? `。同じ番号が${dup}件あったので、後の行の名前を使います` : "") + "。この端末の中だけで使い、送信しません");
+        (dup ? `。同じ番号が${dup}件あったので、後の行の名前を使います` : "") +
+        (skipped ? `。番号を読めない行・1〜${MAX_PEOPLE}番の外の行が${skipped}行あり、読み込んでいません（その人は抽選に出ません）` : "") +
+        "。この端末の中だけで使い、送信しません", skipped > 0);
     } catch (e) {
       renderRoster("名簿を読み込めませんでした。CSV（または.xlsx）のファイルか確認してください。", true);
     }
@@ -2149,7 +2208,7 @@ body.kiosk .kiosk { min-height: 100%; box-sizing: border-box; align-content: cen
     box.style.width = Math.max(140, Math.floor(Math.min(wheelCol.clientWidth, h))) + "px";
   }
   new ResizeObserver(() => { layoutWheel(); fitNextName(); }).observe(wheelCol);
-  addEventListener("resize", () => { layoutWheel(); fitNextName(); layoutList(); });
+  addEventListener("resize", () => { layoutWheel(); fitNextName(); layoutList(); fitReveal(); });
 
 
   // ======================================================================
